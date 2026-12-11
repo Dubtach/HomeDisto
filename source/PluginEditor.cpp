@@ -837,9 +837,12 @@ void HomeDistoAudioProcessorEditor::showActivationDialog()
             }
             else
             {
+                const auto reason = audioProcessor.getLicenseManager().getLastActivationMessage();
                 juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
                                                        "Activation Failed",
-                                                       "That activation code is not valid for Home-Disto.");
+                                                       reason.isNotEmpty()
+                                                           ? reason
+                                                           : juce::String("That activation code is not valid for Home-Disto."));
             }
         }
         delete rawAlert;

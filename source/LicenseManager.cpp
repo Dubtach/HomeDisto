@@ -1,8 +1,6 @@
 #include "LicenseManager.h"
 #include "HomeDistoPublicKey.h"
 
-#include <cstring>
-
 namespace
 {
     juce::String sanitizeLicensee(juce::String text)
@@ -13,34 +11,6 @@ namespace
             text = text.replace("  ", " ");
 
         return text.substring(0, 96).trim();
-    }
-
-    bool decodeBase64(const juce::String& text,
-                      juce::MemoryBlock& result)
-    {
-        juce::MemoryOutputStream output;
-
-        if (!juce::Base64::convertFromBase64(output, text))
-            return false;
-
-        result = output.getMemoryBlock();
-
-        return !result.isEmpty();
-    }
-
-    juce::BigInteger bigIntegerFromBigEndian(
-        const juce::MemoryBlock& input)
-    {
-        juce::MemoryBlock littleEndian;
-        littleEndian.setSize(input.getSize(), false);
-
-        for (size_t i = 0; i < input.getSize(); ++i)
-            littleEndian[i] = input[input.getSize() - 1 - i];
-
-        juce::BigInteger result;
-        result.loadFromMemoryBlock(littleEndian);
-
-        return result;
     }
 }
 
@@ -70,260 +40,39 @@ juce::File LicenseManager::getLicenseFile() const
 //==============================================================================
 bool LicenseManager::verifyCode(
     const juce::String& code,
-    juce::String& licenseeOut) const
+    juce::String& licenseeOut,
+    dubtach::LicenseStatus* statusOut) const
 {
-    // -------------------------------------------------------------
-    // Basic activation-code structure
-    // -------------------------------------------------------------
+    // All the cryptography lives in DubtachLicenseCore.h (shared by every Dubtach plugin).
+    // Accepted: a code starting HD2, signed with the website's key, whose payload says
+    // HOMEDISTO | 2 | FULL | <licensee>.
+    dubtach::Expected expected;
+    expected.product = kProductId;
+    expected.version = kLicenseVersion;
+    expected.type = "FULL";
+    expected.head = kCodePrefix;
 
-    const auto trimmed = code.trim();
+    static const dubtach::PublicKey publicKey{ std::string(HomeDistoLicense::kPublicKey) };
 
-    auto parts =
-        juce::StringArray::fromTokens(
-            trimmed,
-            "|",
-            {});
+    const auto result =
+        dubtach::verifyLicense(code.trim().toStdString(), publicKey, expected);
 
-    if (parts.size() != 3)
+    if (statusOut != nullptr)
+        *statusOut = result.status;
+
+    if (!result.valid())
         return false;
-
-    // HD2 only
-    if (parts[0] != "HD2")
-        return false;
-
-
-    // -------------------------------------------------------------
-    // Decode payload + signature
-    // -------------------------------------------------------------
-
-    juce::MemoryBlock payloadBytes;
-    juce::MemoryBlock signatureBytes;
-
-    if (!decodeBase64(parts[1], payloadBytes))
-        return false;
-
-    if (!decodeBase64(parts[2], signatureBytes))
-        return false;
-
-
-    // -------------------------------------------------------------
-    // Decode payload
-    // -------------------------------------------------------------
-
-    auto payload =
-        juce::String::createStringFromData(
-            payloadBytes.getData(),
-            static_cast<int>(payloadBytes.getSize()));
-
-    if (payload.isEmpty())
-        return false;
-
-
-    auto payloadParts =
-        juce::StringArray::fromTokens(
-            payload,
-            "|",
-            {});
-
-    if (payloadParts.size() != 4)
-        return false;
-
-
-    // HOMEDISTO|2|FULL|Licensee
-    if (payloadParts[0] != "HOMEDISTO")
-        return false;
-
-    if (payloadParts[1].getIntValue() != 2)
-        return false;
-
-    if (payloadParts[2] != "FULL")
-        return false;
-
-
-    // -------------------------------------------------------------
-    // Sanitize licensee
-    // -------------------------------------------------------------
 
     auto licensee =
-        sanitizeLicensee(payloadParts[3]);
+        sanitizeLicensee(juce::String::fromUTF8(result.info.licensee.c_str()));
 
     if (licensee.isEmpty())
-        return false;
-
-
-    // -------------------------------------------------------------
-    // Load embedded PUBLIC key
-    // -------------------------------------------------------------
-
-    juce::RSAKey publicKey{
-    juce::String(HomeDistoLicense::kPublicKey)
-};
-
-if (!publicKey.isValid())
-    return false;
-
-
-    // -------------------------------------------------------------
-    // Determine RSA key size
-    // -------------------------------------------------------------
-
-    auto keyText =
-        juce::String(HomeDistoLicense::kPublicKey);
-
-    auto comma =
-        keyText.indexOfChar(',');
-
-    if (comma <= 0)
-        return false;
-
-    juce::BigInteger modulus;
-
-    modulus.parseString(
-        keyText.substring(comma + 1),
-        16);
-
-    if (modulus.isZero())
-        return false;
-
-    const size_t keyBytes =
-        static_cast<size_t>(
-            (modulus.getHighestBit() + 1 + 7) / 8);
-
-    // 3072-bit RSA = 384 bytes
-    if (signatureBytes.getSize() != keyBytes)
-        return false;
-
-
-    // -------------------------------------------------------------
-    // Convert signature to BigInteger
-    // -------------------------------------------------------------
-
-    auto signatureValue =
-        bigIntegerFromBigEndian(signatureBytes);
-
-    if (signatureValue.isZero())
-        return false;
-
-
-    // -------------------------------------------------------------
-    // RSA public-key operation
-    // -------------------------------------------------------------
-
-    if (!publicKey.applyToValue(signatureValue))
-        return false;
-
-
-    // -------------------------------------------------------------
-    // SHA-256
-    // -------------------------------------------------------------
-
-    juce::SHA256 hash(
-        payload.getCharPointer());
-
-    juce::MemoryBlock digest;
-
-    digest.loadFromHexString(
-        hash.toHexString());
-
-    if (digest.getSize() != 32)
-        return false;
-
-
-    // -------------------------------------------------------------
-    // PKCS#1 v1.5 SHA-256 DigestInfo prefix
-    //
-    // SEQUENCE
-    //   SHA-256 AlgorithmIdentifier
-    //   OCTET STRING (32-byte digest)
-    // -------------------------------------------------------------
-
-    static constexpr unsigned char sha256DigestInfoPrefix[] =
     {
-        0x30, 0x31,
-        0x30, 0x0D,
-        0x06, 0x09,
-        0x60, 0x86, 0x48,
-        0x01, 0x65,
-        0x03, 0x04,
-        0x02, 0x01,
-        0x05, 0x00,
-        0x04, 0x20
-    };
+        if (statusOut != nullptr)
+            *statusOut = dubtach::LicenseStatus::UnreadableContents;
 
-
-    const size_t digestInfoSize =
-        sizeof(sha256DigestInfoPrefix) +
-        digest.getSize();
-
-    if (keyBytes <
-        digestInfoSize + 11)
-    {
         return false;
     }
-
-
-    // -------------------------------------------------------------
-    // Construct expected EMSA-PKCS1-v1_5 block
-    //
-    // 00 01 FF FF FF ... FF 00 DigestInfo
-    // -------------------------------------------------------------
-
-    juce::MemoryBlock expectedEncoded(
-        keyBytes,
-        true);
-
-    auto* encoded =
-        static_cast<unsigned char*>(
-            expectedEncoded.getData());
-
-    encoded[0] = 0x00;
-    encoded[1] = 0x01;
-
-
-    const size_t paddingSize =
-        keyBytes -
-        digestInfoSize -
-        3;
-
-    std::memset(
-        encoded + 2,
-        0xFF,
-        paddingSize);
-
-
-    encoded[2 + paddingSize] = 0x00;
-
-
-    std::memcpy(
-        encoded + 3 + paddingSize,
-        sha256DigestInfoPrefix,
-        sizeof(sha256DigestInfoPrefix));
-
-
-    digest.copyTo(
-        encoded +
-            3 +
-            paddingSize +
-            sizeof(sha256DigestInfoPrefix),
-        0,
-        digest.getSize());
-
-
-    // -------------------------------------------------------------
-    // Compare decrypted signature against expected block
-    // -------------------------------------------------------------
-
-    auto expectedEncodedValue =
-        bigIntegerFromBigEndian(
-            expectedEncoded);
-
-    if (signatureValue != expectedEncodedValue)
-        return false;
-
-
-    // -------------------------------------------------------------
-    // Everything passed
-    // -------------------------------------------------------------
 
     licenseeOut = licensee;
 
@@ -336,13 +85,20 @@ bool LicenseManager::activate(
     const juce::String& activationCodeToStore)
 {
     juce::String verifiedLicensee;
+    auto status = dubtach::LicenseStatus::NotACode;
 
     if (!verifyCode(
             activationCodeToStore,
-            verifiedLicensee))
+            verifiedLicensee,
+            &status))
     {
+        lastActivationMessage =
+            juce::String(dubtach::describe(status));
+
         return false;
     }
+
+    lastActivationMessage.clear();
 
     activationCode =
         activationCodeToStore.trim();
